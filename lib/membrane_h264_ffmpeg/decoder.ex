@@ -145,7 +145,7 @@ defmodule Membrane.H264.FFmpeg.Decoder do
   def handle_buffer(:input, buffer, ctx, state) do
     if new_parameter_sets?(state, buffer) do
       {flushed, state} = start_card_again(state, ctx)
-      {actions, state} = decode_buffer(buffer, ctx, state)
+      {actions, state} = decode_buffer(with_known_sets(state, buffer), ctx, state)
       {flushed ++ actions, state}
     else
       decode_buffer(buffer, ctx, state)
@@ -170,6 +170,12 @@ defmodule Membrane.H264.FFmpeg.Decoder do
       {:error, reason} ->
         raise "Native decoder failed to decode the payload: #{inspect(reason)}"
     end
+  end
+
+  @impl true
+  def handle_info(:collect, _ctx, state) do
+    :erlang.garbage_collect()
+    {[], state}
   end
 
   @impl true
@@ -331,7 +337,8 @@ defmodule Membrane.H264.FFmpeg.Decoder do
   defp new_parameter_sets?(_state, _buffer), do: false
 
   # Passes on the pictures the card decoder still holds, then opens a new
-  # one. The old decoder's card memory goes when this process collects it.
+  # one. The old decoder's card memory goes at the collection `:collect`
+  # asks for: until this callback returns, Membrane still holds the old state.
   defp start_card_again(state, ctx) do
     case flush(state) do
       {:ok, frames} ->
@@ -342,8 +349,8 @@ defmodule Membrane.H264.FFmpeg.Decoder do
         )
 
         state = open(%{state | decoder_ref: nil, replay: [], replay_size: 0})
-        :erlang.garbage_collect()
-        {actions, state}
+        send(self(), :collect)
+        {actions, %{state | format_changed?: true}}
 
       {:error, reason} ->
         state = fall_back(state, reason)
@@ -355,19 +362,50 @@ defmodule Membrane.H264.FFmpeg.Decoder do
     end
   end
 
-  # The SPS (7) and PPS (8) NAL units of an Annex B access unit, by type.
+  # The SPS (7) and PPS (8) NAL units of an Annex B access unit, by type and
+  # id, so a stream that uses several PPS ids keeps each.
   defp find_parameter_sets(payload) do
     for <<_::3, type::5, _::binary>> = nal <- nal_units(payload), type in [7, 8], into: %{} do
-      {type, nal}
+      {{type, set_id(type, nal)}, nal}
     end
   end
 
-  # One of each type: a stream that switches between several PPS ids keeps
-  # only the last one it sent.
+  # An SPS's id follows its profile, flags and level; a PPS's comes first.
+  defp set_id(7, <<_header::8, _profile_flags_level::24, rest::bitstring>>), do: ue(rest)
+  defp set_id(8, <<_header::8, rest::bitstring>>), do: ue(rest)
+  defp set_id(_type, _nal), do: nil
+
   defp parameter_sets(state) do
     state.parameter_sets
     |> Enum.sort()
     |> Enum.map_join(fn {_type, nal} -> <<0, 0, 0, 1>> <> nal end)
+  end
+
+  # An unsigned Exp-Golomb number, or nil when the bits run out.
+  defp ue(bits, zeros \\ 0)
+  defp ue(<<0::1, rest::bitstring>>, zeros) when zeros < 32, do: ue(rest, zeros + 1)
+
+  defp ue(<<1::1, rest::bitstring>>, zeros) do
+    case rest do
+      <<value::size(zeros), _::bitstring>> -> value + Bitwise.bsl(1, zeros) - 1
+      _short -> nil
+    end
+  end
+
+  defp ue(_bits, _zeros), do: nil
+
+  # A new card decoder has seen nothing: a keyframe that carries only the
+  # set that changed gets the others it needs in front.
+  defp with_known_sets(state, buffer) do
+    carried = find_parameter_sets(buffer.payload)
+
+    missing =
+      state.parameter_sets
+      |> Map.drop(Map.keys(carried))
+      |> Enum.sort()
+      |> Enum.map_join(fn {_key, nal} -> <<0, 0, 0, 1>> <> nal end)
+
+    %{buffer | payload: missing <> buffer.payload}
   end
 
   defp nal_units(payload) do
