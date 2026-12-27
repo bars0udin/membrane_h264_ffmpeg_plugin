@@ -20,6 +20,19 @@ defmodule Decoder.HardwareDecoderTest do
     assert {:error, :nocodec} = Native.create("no_such_decoder")
   end
 
+  test "FFmpeg's own decoder working on the card falls back to the processor with no card",
+       ctx do
+    # "cuda" asks for the card through FFmpeg's own H.264 decoder. A test
+    # machine has no CUDA driver, so it fails to open and the processor
+    # decodes; on a box with a card the pictures come down as NV12.
+    log =
+      capture_log(fn ->
+        assert_reference(decode("10-720p", ctx.tmp_dir, with_decoder("cuda")))
+      end)
+
+    assert log =~ ~r/Decoding with cuda|cuda cannot open \(:codec_open\)/
+  end
+
   test "a card's decoder that cannot open leaves the output as the processor makes it", ctx do
     # No NVIDIA card on a test machine: h264_cuvid is in the build and fails
     # to open. On a machine with one, NV12 goes on as the same I420.

@@ -9,6 +9,20 @@ void handle_destroy_state(UnifexEnv *env, State *state) {
   }
 }
 
+// FFmpeg's own H.264 decoder hands each picture's work to the card when it
+// asks for CUDA pictures; with no CUDA format on offer it fails, and the
+// element decodes on the processor instead.
+static enum AVPixelFormat cuda_format(AVCodecContext *ctx,
+                                      const enum AVPixelFormat *formats) {
+  UNIFEX_UNUSED(ctx);
+  for (const enum AVPixelFormat *f = formats; *f != AV_PIX_FMT_NONE; f++) {
+    if (*f == AV_PIX_FMT_CUDA) {
+      return *f;
+    }
+  }
+  return AV_PIX_FMT_NONE;
+}
+
 UNIFEX_TERM create(UnifexEnv *env, char *decoder_name) {
   UNIFEX_TERM res;
   State *state = unifex_alloc_state(env);
@@ -19,9 +33,12 @@ UNIFEX_TERM create(UnifexEnv *env, char *decoder_name) {
 #endif
   // A named decoder (a graphics card's, such as h264_cuvid) is tried by
   // name; the caller falls back to the default one when it cannot open.
+  // "cuda" keeps FFmpeg's own decoder, with the card doing the work.
   int named = decoder_name != NULL && decoder_name[0] != '\0';
-  const AVCodec *codec = named ? avcodec_find_decoder_by_name(decoder_name)
-                               : avcodec_find_decoder(AV_CODEC_ID_H264);
+  int cuda = named && strcmp(decoder_name, "cuda") == 0;
+  const AVCodec *codec = named && !cuda
+                             ? avcodec_find_decoder_by_name(decoder_name)
+                             : avcodec_find_decoder(AV_CODEC_ID_H264);
   if (!codec) {
     res = create_result_error(env, "nocodec");
     goto exit_create;
@@ -33,7 +50,16 @@ UNIFEX_TERM create(UnifexEnv *env, char *decoder_name) {
     goto exit_create;
   }
 
-  if (named) {
+  if (cuda) {
+    AVBufferRef *device = NULL;
+    if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_CUDA, NULL, NULL,
+                               0) < 0) {
+      res = create_result_error(env, "codec_open");
+      goto exit_create;
+    }
+    state->codec_ctx->hw_device_ctx = device;
+    state->codec_ctx->get_format = cuda_format;
+  } else if (named) {
     // cuvid holds 4 pictures back unless told otherwise, which a live
     // camera's newest frame would wait behind. Its timestamps go through its
     // own 10 MHz clock and come back in this time base.
@@ -115,6 +141,20 @@ static int get_frames(UnifexEnv *env, AVPacket *pkt,
       frames = unifex_realloc(frames, (*max_frames) * sizeof(*frames));
       timestamps =
           unifex_realloc(timestamps, (*max_frames) * sizeof(*timestamps));
+    }
+
+    if (frame->format == AV_PIX_FMT_CUDA) {
+      // The picture is in card memory: copy it down as NV12.
+      AVFrame *copy = av_frame_alloc();
+      if (av_hwframe_transfer_data(copy, frame, 0) < 0 ||
+          av_frame_copy_props(copy, frame) < 0) {
+        av_frame_free(&copy);
+        ret = DECODER_DECODE_ERROR;
+        goto exit_get_frames;
+      }
+      av_frame_unref(frame);
+      av_frame_move_ref(frame, copy);
+      av_frame_free(&copy);
     }
 
     enum AVPixelFormat out_fmt = output_format(frame->format);

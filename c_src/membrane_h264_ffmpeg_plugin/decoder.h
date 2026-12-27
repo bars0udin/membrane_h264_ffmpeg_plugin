@@ -6,6 +6,7 @@
 #include <erl_nif.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 #pragma GCC diagnostic pop
 
