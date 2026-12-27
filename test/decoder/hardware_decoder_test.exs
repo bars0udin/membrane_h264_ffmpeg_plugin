@@ -20,6 +20,12 @@ defmodule Decoder.HardwareDecoderTest do
     assert {:error, :nocodec} = Native.create("no_such_decoder")
   end
 
+  test "a decoder freed early decodes nothing more" do
+    {:ok, ref} = Native.create("")
+    assert :ok = Native.destroy(ref)
+    assert {:error, :closed} = Native.flush(false, ref)
+  end
+
   test "FFmpeg's own decoder working on the card falls back to the processor with no card",
        ctx do
     # "cuda" asks for the card through FFmpeg's own H.264 decoder. A test
@@ -140,6 +146,25 @@ defmodule Decoder.HardwareDecoderTest do
     assert length(Regex.scan(~r/Decoding with stale_card/, log)) == 2
   end
 
+  test "a card with room for one decoder frees the old one before it starts again", ctx do
+    # A card shared with other work has little memory free; at a change of
+    # parameter sets the old decoder has to go before the new one opens, or
+    # the new one does not fit and the processor takes the stream.
+    input = fixture("input-100-240p-new-pps.h264")
+    {_name, expected} = decode(input, ctx.tmp_dir, H264.FFmpeg.Decoder)
+    expected = File.read!(expected)
+    OneCard.reset()
+
+    log =
+      capture_log(fn ->
+        {_name, out_path} = decode(input, ctx.tmp_dir, one_card())
+        assert File.read!(out_path) == expected
+      end)
+
+    assert length(Regex.scan(~r/Decoding with one_card/, log)) == 2
+    refute log =~ "decoding on the processor"
+  end
+
   test "a card decoder stays open where a stream repeats the same parameter sets", ctx do
     # One encode joined to itself: the second keyframe repeats the first
     # one's parameter sets byte for byte, so the card decoder carries on.
@@ -189,6 +214,9 @@ defmodule Decoder.HardwareDecoderTest do
 
   defp stale_card,
     do: struct(H264.FFmpeg.Decoder, hardware_decoder: "stale_card", native: StaleCard)
+
+  defp one_card,
+    do: struct(H264.FFmpeg.Decoder, hardware_decoder: "one_card", native: OneCard)
 
   defp fixture(file), do: Path.expand("../fixtures/#{file}", __DIR__)
 
@@ -270,6 +298,9 @@ defmodule FailingCard do
   end
 
   def get_metadata(ref), do: Native.get_metadata(ref)
+
+  def destroy({:card, ref}), do: Native.destroy(ref)
+  def destroy(ref), do: Native.destroy(ref)
 end
 
 defmodule StaleCard do
@@ -303,6 +334,9 @@ defmodule StaleCard do
   def get_metadata({:stale, ref, _seen}), do: Native.get_metadata(ref)
   def get_metadata(ref), do: Native.get_metadata(ref)
 
+  def destroy({:stale, ref, _seen}), do: Native.destroy(ref)
+  def destroy(ref), do: Native.destroy(ref)
+
   defp parameter_sets?(payload),
     do:
       Enum.any?(nal_units(payload), &match?(<<_::3, type::5, _::binary>> when type in [7, 8], &1))
@@ -317,4 +351,44 @@ defmodule StaleCard do
   defp nal_units(payload) do
     payload |> :binary.split(<<0, 0, 1>>, [:global]) |> Enum.drop(1) |> Enum.reject(&(&1 == ""))
   end
+end
+
+defmodule OneCard do
+  @moduledoc false
+  # Stands in for a card with memory for one decoder: a second one does not
+  # open while the first is still there.
+  alias Membrane.H264.FFmpeg.Decoder.Native
+
+  def reset, do: :persistent_term.put(__MODULE__, :atomics.new(1, []))
+
+  def create(""), do: Native.create("")
+
+  def create(_name) do
+    open = :persistent_term.get(__MODULE__)
+
+    if :atomics.compare_exchange(open, 1, 0, 1) == :ok do
+      {:ok, ref} = Native.create("")
+      {:ok, {:one, ref}}
+    else
+      {:error, :codec_open}
+    end
+  end
+
+  def decode(payload, pts, dts, shm?, {:one, ref}),
+    do: Native.decode(payload, pts, dts, shm?, ref)
+
+  def decode(payload, pts, dts, shm?, ref), do: Native.decode(payload, pts, dts, shm?, ref)
+
+  def flush(shm?, {:one, ref}), do: Native.flush(shm?, ref)
+  def flush(shm?, ref), do: Native.flush(shm?, ref)
+
+  def get_metadata({:one, ref}), do: Native.get_metadata(ref)
+  def get_metadata(ref), do: Native.get_metadata(ref)
+
+  def destroy({:one, ref}) do
+    :atomics.put(:persistent_term.get(__MODULE__), 1, 0)
+    Native.destroy(ref)
+  end
+
+  def destroy(ref), do: Native.destroy(ref)
 end
