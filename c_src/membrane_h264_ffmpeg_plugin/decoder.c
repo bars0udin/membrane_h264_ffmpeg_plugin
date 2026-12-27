@@ -67,7 +67,16 @@ UNIFEX_TERM create(UnifexEnv *env, char *decoder_name) {
     state->codec_ctx->pkt_timebase = av_make_q(1, 90000);
   }
 
-  if (avcodec_open2(state->codec_ctx, codec, NULL) < 0) {
+  // cuvid keeps 25 pictures on the card by default, 310 MB at 4K. Ten
+  // cover a 4K stream's reference pictures (6 at most at level 5.x) with
+  // room for the one being decoded and the one being handed back.
+  AVDictionary *options = NULL;
+  if (named && strstr(decoder_name, "_cuvid") != NULL) {
+    av_dict_set(&options, "surfaces", "10", 0);
+  }
+  int opened = avcodec_open2(state->codec_ctx, codec, &options);
+  av_dict_free(&options);
+  if (opened < 0) {
     res = create_result_error(env, "codec_open");
     goto exit_create;
   }
@@ -198,9 +207,21 @@ exit_get_frames:
   return ret;
 }
 
+// Frees the decoder now rather than when the BEAM collects its state: a
+// card holds memory for each decoder, and the next one may not fit beside it.
+UNIFEX_TERM destroy(UnifexEnv *env, State *state) {
+  if (state->codec_ctx != NULL) {
+    avcodec_free_context(&state->codec_ctx);
+  }
+  return destroy_result_ok(env);
+}
+
 UNIFEX_TERM decode(UnifexEnv *env, UnifexPayload *payload, int64_t pts,
                    int64_t dts, int use_shm, State *state) {
   UNIFEX_TERM res_term;
+  if (state->codec_ctx == NULL) {
+    return decode_result_error(env, "closed");
+  }
   AVPacket *pkt = NULL;
   int max_frames = 16, frame_cnt = 0;
   UnifexPayload **out_frames = NULL;
@@ -248,6 +269,9 @@ UNIFEX_TERM decode(UnifexEnv *env, UnifexPayload *payload, int64_t pts,
 
 UNIFEX_TERM flush(UnifexEnv *env, int use_shm, State *state) {
   UNIFEX_TERM res_term;
+  if (state->codec_ctx == NULL) {
+    return flush_result_error(env, "closed");
+  }
   int max_frames = 8, frame_cnt = 0;
   UnifexPayload **out_frames = NULL;
   int64_t *pts_list = NULL;
@@ -284,6 +308,9 @@ UNIFEX_TERM flush(UnifexEnv *env, int use_shm, State *state) {
 
 UNIFEX_TERM get_metadata(UnifexEnv *env, State *state) {
   char *pix_format;
+  if (state->codec_ctx == NULL) {
+    return get_metadata_result_error_pix_fmt(env);
+  }
   // Pictures the card keeps in its own memory (CUDA) come down in the
   // decoder's software format, NV12 for 8-bit H.264.
   enum AVPixelFormat format = state->codec_ctx->pix_fmt == AV_PIX_FMT_CUDA
