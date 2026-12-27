@@ -91,7 +91,13 @@ defmodule Membrane.H264.FFmpeg.Decoder do
       max_replay: opts.max_replay,
       last_pts: nil,
       drop_until: nil,
-      decoded?: false
+      decoded?: false,
+      # Diagnostic only (EAGLE_DECODE_TRACE=1): logs each keyframe's parameter
+      # sets and a hash of every picture passed on, 25 to a line.
+      trace:
+        if(System.get_env("EAGLE_DECODE_TRACE") in ["1", "true"],
+          do: %{n_in: 0, n_out: 0, hashes: []}
+        )
     }
 
     {[], state}
@@ -143,6 +149,8 @@ defmodule Membrane.H264.FFmpeg.Decoder do
   end
 
   def handle_buffer(:input, buffer, ctx, state) do
+    state = trace_in(state, buffer)
+
     if new_parameter_sets?(state, buffer) do
       {flushed, state} = start_card_again(state, ctx)
       {actions, state} = decode_buffer(with_known_sets(state, buffer), ctx, state)
@@ -285,7 +293,10 @@ defmodule Membrane.H264.FFmpeg.Decoder do
           update_stream_format_if_needed(state, ctx.pads.input.stream_format)
 
         {stream_format ++ [buffer: {:output, buffers}],
-         %{state | last_pts: latest(state.last_pts, buffers), drop_until: nil}}
+         trace_out(
+           %{state | last_pts: latest(state.last_pts, buffers), drop_until: nil},
+           buffers
+         )}
     end
   end
 
@@ -360,6 +371,71 @@ defmodule Membrane.H264.FFmpeg.Decoder do
           :none -> {[], state}
         end
     end
+  end
+
+  defp trace_in(%{trace: nil} = state, _buffer), do: state
+
+  defp trace_in(%{trace: trace} = state, buffer) do
+    if keyframe?(buffer) do
+      sets =
+        buffer.payload
+        |> find_parameter_sets()
+        |> Enum.map_join(" ", fn {{type, id}, nal} ->
+          "#{type}/#{id}:#{Integer.to_string(:erlang.crc32(nal), 16)}"
+        end)
+
+      Membrane.Logger.info(
+        "trace key in=#{trace.n_in} out=#{trace.n_out} pts=#{buffer.pts} " <>
+          "card=#{state.hardware?} decoded=#{state.decoded?} sets=[#{sets}] " <>
+          "stored=#{map_size(state.parameter_sets)} " <>
+          "restart=#{new_parameter_sets?(state, buffer)} size=#{byte_size(buffer.payload)}"
+      )
+    end
+
+    %{state | trace: %{trace | n_in: trace.n_in + 1}}
+  end
+
+  defp trace_out(%{trace: nil} = state, _buffers), do: state
+
+  defp trace_out(%{trace: trace} = state, buffers) do
+    hashes =
+      Enum.reduce(buffers, trace.hashes, fn %Buffer{pts: pts, payload: payload}, acc ->
+        [{pts, picture_hash(payload)} | acc]
+      end)
+
+    trace = %{trace | n_out: trace.n_out + length(buffers), hashes: hashes}
+
+    if length(hashes) >= 25 do
+      [{last, _} | _] = hashes
+      [{first, _} | _] = Enum.reverse(hashes)
+
+      Membrane.Logger.info(
+        "trace pics in=#{trace.n_in} out=#{trace.n_out} card=#{state.hardware?} " <>
+          "pts=#{first}..#{last} h=" <>
+          (hashes |> Enum.reverse() |> Enum.map_join(",", fn {_pts, h} -> h end))
+      )
+
+      %{state | trace: %{trace | hashes: []}}
+    else
+      %{state | trace: trace}
+    end
+  end
+
+  # A hash of a 1 MB band of luma from the middle of the picture, plus the
+  # band's mean: equal pictures hash equal on any decoder, since H.264
+  # decoding is exact.
+  defp picture_hash(payload) do
+    luma = div(byte_size(payload) * 2, 3)
+    len = min(1_048_576, luma)
+    band = binary_part(payload, div(luma - len, 2), len)
+
+    mean =
+      div(
+        Enum.sum(for <<b <- binary_part(band, 0, min(4096, len))>>, do: b),
+        max(min(4096, len), 1)
+      )
+
+    Integer.to_string(:erlang.crc32(band), 16) <> "/" <> Integer.to_string(mean)
   end
 
   # The SPS (7) and PPS (8) NAL units of an Annex B access unit, by type and
