@@ -284,7 +284,12 @@ UNIFEX_TERM flush(UnifexEnv *env, int use_shm, State *state) {
 
 UNIFEX_TERM get_metadata(UnifexEnv *env, State *state) {
   char *pix_format;
-  switch (state->codec_ctx->pix_fmt) {
+  // Pictures the card keeps in its own memory (CUDA) come down in the
+  // decoder's software format, NV12 for 8-bit H.264.
+  enum AVPixelFormat format = state->codec_ctx->pix_fmt == AV_PIX_FMT_CUDA
+                                  ? state->codec_ctx->sw_pix_fmt
+                                  : state->codec_ctx->pix_fmt;
+  switch (format) {
   case AV_PIX_FMT_YUVJ420P:
   case AV_PIX_FMT_YUV420P:
   case AV_PIX_FMT_NV12:

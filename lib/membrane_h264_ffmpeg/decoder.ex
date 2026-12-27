@@ -281,11 +281,21 @@ defmodule Membrane.H264.FFmpeg.Decoder do
         {[], state}
 
       buffers ->
-        {stream_format, state} =
-          update_stream_format_if_needed(state, ctx.pads.input.stream_format)
+        case update_stream_format_if_needed(state, ctx.pads.input.stream_format) do
+          {:ok, stream_format, state} ->
+            {stream_format ++ [buffer: {:output, buffers}],
+             %{state | last_pts: latest(state.last_pts, buffers), drop_until: nil}}
 
-        {stream_format ++ [buffer: {:output, buffers}],
-         %{state | last_pts: latest(state.last_pts, buffers), drop_until: nil}}
+          # A card decoder whose picture format cannot be read: the
+          # processor decodes those pictures again.
+          {:error, reason} when state.hardware? ->
+            state = fall_back(state, reason)
+
+            case replay(state) do
+              {:ok, frames} -> output(frames, ctx, state)
+              :none -> {[], state}
+            end
+        end
     end
   end
 
@@ -433,17 +443,21 @@ defmodule Membrane.H264.FFmpeg.Decoder do
   defp keyframe?(_buffer), do: true
 
   defp update_stream_format_if_needed(%{format_changed?: true} = state, in_stream_format) do
-    {[stream_format: {:output, generate_stream_format(state, in_stream_format)}],
-     %{state | format_changed?: false}}
+    case state.native.get_metadata(state.decoder_ref) do
+      {:ok, width, height, pix_fmt} ->
+        stream_format = generate_stream_format({width, height, pix_fmt}, in_stream_format)
+        {:ok, [stream_format: {:output, stream_format}], %{state | format_changed?: false}}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
   end
 
   defp update_stream_format_if_needed(%{format_changed?: false} = state, _in_stream_format) do
-    {[], state}
+    {:ok, [], state}
   end
 
-  defp generate_stream_format(state, input_stream_format) do
-    {:ok, width, height, pix_fmt} = state.native.get_metadata(state.decoder_ref)
-
+  defp generate_stream_format({width, height, pix_fmt}, input_stream_format) do
     framerate =
       case input_stream_format do
         nil -> {0, 1}

@@ -111,6 +111,16 @@ defmodule Decoder.HardwareDecoderTest do
     end
   end
 
+  test "a card decoder whose picture format cannot be read hands the stream to the processor",
+       ctx do
+    # A card decoder that answers its pictures in card memory (CUDA) has no
+    # format the element can name; it must not take the pipeline down.
+    FailingCard.fail_at(:get_metadata)
+    log = capture_log(fn -> assert_reference(decode("100-240p", ctx.tmp_dir, card())) end)
+
+    assert log =~ "failing_card failed (:pix_fmt), decoding on the processor"
+  end
+
   test "a card decoder that keeps the first parameter sets it saw starts again where they change",
        ctx do
     # Two encodes joined, the second with its own PPS under the same id, as a
@@ -252,7 +262,13 @@ defmodule FailingCard do
 
   def flush(shm?, ref), do: Native.flush(shm?, ref)
 
-  def get_metadata({:card, ref}), do: Native.get_metadata(ref)
+  def get_metadata({:card, ref}) do
+    case :persistent_term.get(__MODULE__) do
+      {:get_metadata, _count} -> {:error, :pix_fmt}
+      _other -> Native.get_metadata(ref)
+    end
+  end
+
   def get_metadata(ref), do: Native.get_metadata(ref)
 end
 
